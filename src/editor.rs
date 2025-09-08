@@ -60,7 +60,7 @@ pub struct Editor {
     terminal: Terminal,
     cursor_x: u16,
     cursor_y: u16,
-    render_x: u16,
+    render_x: usize,
     row_offset: u16,
     col_offset: u16,
     rows: Vec<Row>,
@@ -263,11 +263,13 @@ impl Editor {
         self.draw_status_bar(&mut buffer);
         self.draw_message_bar(&mut buffer);
         
-        // Position cursor relative to scroll offset
+        // Position cursor relative to scroll offset, accounting for line numbers
+        let line_num_width = self.get_line_number_width();
+        let line_num_area_width = line_num_width + 1; // +1 for separator space
         buffer.push_str(&format!(
             "\x1b[{};{}H",
             (self.cursor_y - self.row_offset) + 1,
-            (self.render_x - self.col_offset) + 1
+            (self.render_x - self.col_offset as usize) as u16 + 1 + line_num_area_width as u16
         )); // Position cursor
         buffer.push_str("\x1b[?25h"); // Show cursor
 
@@ -278,7 +280,7 @@ impl Editor {
     fn scroll(&mut self) {
         self.render_x = 0;
         if (self.cursor_y as usize) < self.rows.len() {
-            self.render_x = self.cx_to_rx(self.cursor_y as usize, self.cursor_x as usize) as u16;
+            self.render_x = self.cx_to_rx(self.cursor_y as usize, self.cursor_x as usize);
         }
         
         let (_, height) = self.terminal.size();
@@ -292,13 +294,17 @@ impl Editor {
             self.row_offset = self.cursor_y - screen_rows + 1;
         }
         
-        // Horizontal scrolling
+        // Horizontal scrolling, accounting for line number area
         let (width, _) = self.terminal.size();
-        if self.render_x < self.col_offset {
-            self.col_offset = self.render_x;
+        let line_num_width = self.get_line_number_width();
+        let line_num_area_width = line_num_width + 1; // +1 for separator space
+        let available_width = width.saturating_sub(line_num_area_width as u16);
+        
+        if self.render_x < self.col_offset as usize {
+            self.col_offset = self.render_x as u16;
         }
-        if self.render_x >= self.col_offset + width {
-            self.col_offset = self.render_x - width + 1;
+        if self.render_x >= self.col_offset as usize + available_width as usize {
+            self.col_offset = (self.render_x.saturating_sub(available_width as usize).saturating_add(1)) as u16;
         }
     }
     
@@ -342,9 +348,16 @@ impl Editor {
         }
     }
 
+    fn get_line_number_width(&self) -> usize {
+        let total_lines = self.rows.len().max(1);
+        total_lines.to_string().len()
+    }
+    
     fn draw_rows(&self, buffer: &mut Buffer) {
         let (width, height) = self.terminal.size();
         let screen_rows = height.saturating_sub(2); // Reserve space for status and message bars
+        let line_num_width = self.get_line_number_width();
+        let line_num_area_width = line_num_width + 1; // +1 for separator space
         
         for y in 0..screen_rows {
             let file_row = (y + self.row_offset) as usize;
@@ -353,12 +366,33 @@ impl Editor {
                 buffer.push_str("\r\n");
             }
             
+            // Draw line numbers first
+            if file_row < self.rows.len() {
+                let line_num = file_row + 1;
+                let line_num_str = format!("{:width$} ", line_num, width = line_num_width);
+                
+                // Highlight current line number
+                if file_row == self.cursor_y as usize {
+                    buffer.push_str("\x1b[93m"); // Bright yellow for current line
+                } else {
+                    buffer.push_str("\x1b[90m"); // Dark gray for other lines
+                }
+                buffer.push_str(&line_num_str);
+                buffer.push_str("\x1b[39m"); // Reset color
+            } else {
+                // Empty line numbers for lines beyond file content
+                for _ in 0..line_num_area_width {
+                    buffer.push_str(" ");
+                }
+            }
+            
             if file_row >= self.rows.len() {
                 if self.rows.is_empty() && y == screen_rows / 3 {
                     // Welcome message
-                    let welcome = format!("Kilo editor -- version {}", VERSION);
-                    let welcome_len = welcome.len().min(width as usize);
-                    let padding = (width as usize).saturating_sub(welcome_len) / 2;
+                    let available_width = (width as usize).saturating_sub(line_num_area_width);
+                    let welcome = format!("Sejal terminal -- version {}", VERSION);
+                    let welcome_len = welcome.len().min(available_width);
+                    let padding = available_width.saturating_sub(welcome_len) / 2;
                     
                     if padding > 0 {
                         buffer.push_str("~");
@@ -372,8 +406,9 @@ impl Editor {
                 }
             } else {
                 let row = &self.rows[file_row];
+                let available_width = (width as usize).saturating_sub(line_num_area_width);
                 let len = if (self.col_offset as usize) < row.render.len() {
-                    let end = (self.col_offset as usize + width as usize).min(row.render.len());
+                    let end = (self.col_offset as usize + available_width).min(row.render.len());
                     end - self.col_offset as usize
                 } else {
                     0
