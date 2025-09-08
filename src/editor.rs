@@ -3,6 +3,13 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::{fs, io, time::Duration};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+enum VimMode {
+    Normal,
+    Insert,
+    Command,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum HighlightType {
     Normal = 0,
     Comment,
@@ -66,9 +73,10 @@ pub struct Editor {
     rows: Vec<Row>,
     filename: Option<String>,
     status_message: String,
+    vim_mode: VimMode,
+    command_buffer: String,
     status_time: std::time::Instant,
     dirty: bool,
-    quit_times: u8,
     last_match: Option<usize>,
     search_direction: i32,
     syntax: Option<SyntaxHighlight>,
@@ -98,10 +106,11 @@ impl Editor {
             col_offset: 0,
             rows: Vec::new(),
             filename: None,
-            status_message: String::from("HELP: Ctrl-S = save | Ctrl-Q = quit | Ctrl-F = find"),
+            status_message: String::from("HELP: :w = save | :q = quit | Ctrl-F = find"),
+            vim_mode: VimMode::Normal,
+            command_buffer: String::new(),
             status_time: std::time::Instant::now(),
             dirty: false,
-            quit_times: 3,
             last_match: None,
             search_direction: 1,
             syntax: None,
@@ -129,36 +138,90 @@ impl Editor {
 
     fn process_keypress(&mut self) -> Result<(), std::io::Error> {
         let key = self.terminal.read_key()?;
+        
+        match self.vim_mode {
+            VimMode::Normal => self.process_normal_mode(key),
+            VimMode::Insert => self.process_insert_mode(key),
+            VimMode::Command => self.process_command_mode(key),
+        }?;
+        
+        Ok(())
+    }
+
+    fn process_normal_mode(&mut self, key: KeyEvent) -> Result<(), std::io::Error> {
         match key {
             KeyEvent {
-                code: KeyCode::Char('q'),
+                code: KeyCode::Char('f'),
                 modifiers: KeyModifiers::CONTROL,
-                .. // Ignore other fields like kind and state
+                ..
             } => {
-                if self.dirty && self.quit_times > 0 {
-                    self.set_status_message(&format!(
-                        "WARNING!!! File has unsaved changes. Press Ctrl-Q {} more times to quit.",
-                        self.quit_times
-                    ));
-                    self.quit_times -= 1;
-                    return Ok(());
-                }
-                self.should_quit = true;
+                self.find();
             }
-            KeyEvent {
-                code: KeyCode::Char('s'),
-                modifiers: KeyModifiers::CONTROL,
-                .. // Ignore other fields like kind and state
-            } => {
-                self.save();
+            // Vim mode switching
+            KeyEvent { code: KeyCode::Char('i'), .. } => {
+                self.vim_mode = VimMode::Insert;
+            }
+            // Command mode
+            KeyEvent { code: KeyCode::Char(':'), .. } => {
+                self.vim_mode = VimMode::Command;
+                self.command_buffer.clear();
+                self.command_buffer.push(':');
+            }
+            // Vim navigation (hjkl)
+            KeyEvent { code: KeyCode::Char('h'), .. } => self.move_cursor(KeyCode::Left),
+            KeyEvent { code: KeyCode::Char('j'), .. } => self.move_cursor(KeyCode::Down),
+            KeyEvent { code: KeyCode::Char('k'), .. } => self.move_cursor(KeyCode::Up),
+            KeyEvent { code: KeyCode::Char('l'), .. } => self.move_cursor(KeyCode::Right),
+            // Arrow keys still work in normal mode
+            KeyEvent { code: KeyCode::Up, .. }
+            | KeyEvent { code: KeyCode::Down, .. }
+            | KeyEvent { code: KeyCode::Left, .. }
+            | KeyEvent { code: KeyCode::Right, .. } => {
+                self.move_cursor(key.code);
+            }
+            KeyEvent { code: KeyCode::Home, .. } => self.cursor_x = 0,
+            KeyEvent { code: KeyCode::End, .. } => {
+                if (self.cursor_y as usize) < self.rows.len() {
+                    self.cursor_x = self.rows[self.cursor_y as usize].text.len() as u16;
+                }
+            }
+            KeyEvent { code: KeyCode::PageUp, .. } => {
+                let (_, height) = self.terminal.size();
+                let screen_rows = height.saturating_sub(2);
+                self.cursor_y = self.row_offset;
+                for _ in 0..screen_rows {
+                    self.move_cursor(KeyCode::Up);
+                }
+            }
+            KeyEvent { code: KeyCode::PageDown, .. } => {
+                let (_, height) = self.terminal.size();
+                let screen_rows = height.saturating_sub(2);
+                self.cursor_y = self.row_offset + screen_rows.saturating_sub(1);
+                if (self.cursor_y as usize) > self.rows.len() {
+                    self.cursor_y = self.rows.len() as u16;
+                }
+                for _ in 0..screen_rows {
+                    self.move_cursor(KeyCode::Down);
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+
+    fn process_insert_mode(&mut self, key: KeyEvent) -> Result<(), std::io::Error> {
+        match key {
+            KeyEvent { code: KeyCode::Esc, .. } => {
+                self.vim_mode = VimMode::Normal;
             }
             KeyEvent {
                 code: KeyCode::Char('f'),
                 modifiers: KeyModifiers::CONTROL,
-                .. // Ignore other fields like kind and state
+                ..
             } => {
                 self.find();
             }
+            // Movement keys work in insert mode
             KeyEvent { code: KeyCode::Up, .. }
             | KeyEvent { code: KeyCode::Down, .. }
             | KeyEvent { code: KeyCode::Left, .. }
@@ -204,9 +267,62 @@ impl Editor {
             KeyEvent { code: KeyCode::Char(c), .. } => self.insert_char(c),
             _ => (),
         }
-        
-        self.quit_times = 3; // Reset quit times on any other keypress
         Ok(())
+    }
+
+    fn process_command_mode(&mut self, key: KeyEvent) -> Result<(), std::io::Error> {
+        match key {
+            KeyEvent { code: KeyCode::Esc, .. } => {
+                self.vim_mode = VimMode::Normal;
+                self.command_buffer.clear();
+            }
+            KeyEvent { code: KeyCode::Enter, .. } => {
+                self.execute_command();
+                self.vim_mode = VimMode::Normal;
+                self.command_buffer.clear();
+            }
+            KeyEvent { code: KeyCode::Backspace, .. } => {
+                if self.command_buffer.len() > 1 { // Keep the ':'
+                    self.command_buffer.pop();
+                } else {
+                    // If we backspace the ':', exit command mode
+                    self.vim_mode = VimMode::Normal;
+                    self.command_buffer.clear();
+                }
+            }
+            KeyEvent { code: KeyCode::Char(c), .. } => {
+                self.command_buffer.push(c);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn execute_command(&mut self) {
+        let command = &self.command_buffer[1..]; // Remove the ':'
+        
+        match command {
+            "q" => {
+                if self.dirty {
+                    self.set_status_message("No write since last change. Use :q! to quit without saving.");
+                } else {
+                    self.should_quit = true;
+                }
+            }
+            "q!" => {
+                self.should_quit = true;
+            }
+            "w" => {
+                self.save();
+            }
+            "wq" => {
+                self.save();
+                self.should_quit = true;
+            }
+            _ => {
+                self.set_status_message(&format!("Unknown command: {}", command));
+            }
+        }
     }
 
     pub fn move_cursor(&mut self, key: KeyCode) {
@@ -464,7 +580,12 @@ impl Editor {
         let (width, _) = self.terminal.size();
         let filename = self.filename.as_deref().unwrap_or("[No Name]");
         let modified = if self.dirty { " (modified)" } else { "" };
-        let left_status = format!("{:.20} - {} lines{}", filename, self.rows.len(), modified);
+        let mode_str = match self.vim_mode {
+            VimMode::Normal => "NORMAL",
+            VimMode::Insert => "INSERT",
+            VimMode::Command => "COMMAND",
+        };
+        let left_status = format!("{:.20} - {} lines{} | {}", filename, self.rows.len(), modified, mode_str);
         let file_type = self.syntax.as_ref().map(|s| s.file_type.as_str()).unwrap_or("no ft");
         let right_status = format!("{} | {}/{}", file_type, self.cursor_y + 1, self.rows.len());
         
@@ -492,7 +613,12 @@ impl Editor {
         buffer.push_str("\x1b[K"); // Clear line
         
         let (width, _) = self.terminal.size();
-        if self.status_time.elapsed() < Duration::from_secs(5) {
+        
+        // Show command buffer in command mode
+        if self.vim_mode == VimMode::Command && !self.command_buffer.is_empty() {
+            let msg_len = self.command_buffer.len().min(width as usize);
+            buffer.push_str(&self.command_buffer[..msg_len]);
+        } else if self.status_time.elapsed() < Duration::from_secs(5) {
             let msg_len = self.status_message.len().min(width as usize);
             buffer.push_str(&self.status_message[..msg_len]);
         }
