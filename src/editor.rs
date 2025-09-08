@@ -2,16 +2,57 @@ use crate::terminal::Terminal;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::{fs, io, time::Duration};
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HighlightType {
+    Normal = 0,
+    Comment,
+    MlComment,
+    Keyword1,
+    Keyword2,
+    String,
+    Number,
+    Match,
+}
+
+#[derive(Debug, Clone)]
+struct SyntaxHighlight {
+    file_type: String,
+    file_match: Vec<String>,
+    keywords: Vec<String>,
+    singleline_comment_start: Option<String>,
+    multiline_comment_start: Option<String>,
+    multiline_comment_end: Option<String>,
+    flags: u8,
+}
+
+const HL_HIGHLIGHT_NUMBERS: u8 = 1 << 0;
+const HL_HIGHLIGHT_STRINGS: u8 = 1 << 1;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct Buffer {
     content: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Row {
+    idx: usize,
     text: String,
     render: String,
+    hl: Vec<HighlightType>,
+    hl_open_comment: bool,
+}
+
+impl Default for Row {
+    fn default() -> Self {
+        Self {
+            idx: 0,
+            text: String::new(),
+            render: String::new(),
+            hl: Vec::new(),
+            hl_open_comment: false,
+        }
+    }
 }
 
 pub struct Editor {
@@ -30,6 +71,7 @@ pub struct Editor {
     quit_times: u8,
     last_match: Option<usize>,
     search_direction: i32,
+    syntax: Option<SyntaxHighlight>,
 }
 
 impl Buffer {
@@ -62,6 +104,7 @@ impl Editor {
             quit_times: 3,
             last_match: None,
             search_direction: 1,
+            syntax: None,
         }
     }
 
@@ -339,7 +382,39 @@ impl Editor {
                 if len > 0 {
                     let start = self.col_offset as usize;
                     let end = start + len;
-                    buffer.push_str(&row.render[start..end]);
+                    let render_chars: Vec<char> = row.render.chars().collect();
+                    let mut current_color = None::<u8>;
+                    
+                    for i in start..end {
+                        if i < render_chars.len() {
+                            let c = render_chars[i];
+                            let hl = if i < row.hl.len() { row.hl[i] } else { HighlightType::Normal };
+                            
+                            if c.is_control() {
+                                let sym = if (c as u8) <= 26 { (b'@' + c as u8) as char } else { '?' };
+                                buffer.push_str("\x1b[7m"); // Invert
+                                buffer.push_str(&sym.to_string());
+                                buffer.push_str("\x1b[m"); // Reset
+                                if let Some(color) = current_color {
+                                    buffer.push_str(&format!("\x1b[{}m", color));
+                                }
+                            } else if hl == HighlightType::Normal {
+                                if current_color.is_some() {
+                                    buffer.push_str("\x1b[39m"); // Reset to default
+                                    current_color = None;
+                                }
+                                buffer.push_str(&c.to_string());
+                            } else {
+                                let color = Self::syntax_to_color(hl);
+                                if current_color != Some(color) {
+                                    current_color = Some(color);
+                                    buffer.push_str(&format!("\x1b[{}m", color));
+                                }
+                                buffer.push_str(&c.to_string());
+                            }
+                        }
+                    }
+                    buffer.push_str("\x1b[39m"); // Reset color
                 }
             }
             
@@ -355,7 +430,8 @@ impl Editor {
         let filename = self.filename.as_deref().unwrap_or("[No Name]");
         let modified = if self.dirty { " (modified)" } else { "" };
         let left_status = format!("{:.20} - {} lines{}", filename, self.rows.len(), modified);
-        let right_status = format!("{}/{}", self.cursor_y + 1, self.rows.len());
+        let file_type = self.syntax.as_ref().map(|s| s.file_type.as_str()).unwrap_or("no ft");
+        let right_status = format!("{} | {}/{}", file_type, self.cursor_y + 1, self.rows.len());
         
         let left_len = left_status.len().min(width as usize);
         buffer.push_str(&left_status[..left_len]);
@@ -392,16 +468,21 @@ impl Editor {
         self.filename = Some(filename.to_string());
         self.rows = contents
             .lines()
-            .map(|line| {
+            .enumerate()
+            .map(|(idx, line)| {
                 let mut row = Row {
+                    idx,
                     text: line.to_string(),
                     render: String::new(),
+                    hl: Vec::new(),
+                    hl_open_comment: false,
                 };
                 Self::update_row(&mut row);
                 row
             })
             .collect();
         self.dirty = false;
+        self.select_syntax_highlight();
     }
 
     pub fn insert_newline(&mut self) {
@@ -410,9 +491,13 @@ impl Editor {
         
         // If we're past the end of the document, pad with empty rows
         while y >= self.rows.len() {
+            let idx = self.rows.len();
             self.rows.push(Row {
+                idx,
                 text: String::new(),
                 render: String::new(),
+                hl: Vec::new(),
+                hl_open_comment: false,
             });
         }
         
@@ -423,14 +508,26 @@ impl Editor {
         
         // Insert the new row with the split text
         let mut new_row = Row {
+            idx: y + 1,
             text: new_line_text,
             render: String::new(),
+            hl: Vec::new(),
+            hl_open_comment: false,
         };
         Self::update_row(&mut new_row);
         self.rows.insert(y + 1, new_row);
         
+        // Update indices for rows after insertion
+        for i in (y + 1)..self.rows.len() {
+            self.rows[i].idx = i;
+        }
+        
         // Update the current row's render
         Self::update_row(&mut self.rows[y]);
+        
+        // Update syntax highlighting for affected rows
+        self.update_syntax(y);
+        self.update_syntax(y + 1);
         
         // Move cursor to the beginning of the new line
         self.cursor_y += 1;
@@ -455,6 +552,7 @@ impl Editor {
         let insert_pos = x.min(row.text.len());
         row.text.insert(insert_pos, c);
         Self::update_row(row);
+        self.update_syntax(y);
         self.cursor_x += 1;
         self.dirty = true;
     }
@@ -470,13 +568,21 @@ impl Editor {
         if x > 0 && x <= self.rows[y].text.len() {
             self.rows[y].text.remove(x - 1);
             Self::update_row(&mut self.rows[y]);
+            self.update_syntax(y);
             self.cursor_x -= 1;
             self.dirty = true;
         } else if y > 0 {
             let prev_line_len = self.rows[y - 1].text.len();
             let current_line = self.rows.remove(y);
             self.rows[y - 1].text.push_str(&current_line.text);
+            
+            // Update indices for rows after deletion
+            for i in y..self.rows.len() {
+                self.rows[i].idx = i;
+            }
+            
             Self::update_row(&mut self.rows[y - 1]);
+            self.update_syntax(y - 1);
             self.cursor_y -= 1;
             self.cursor_x = prev_line_len as u16;
             self.dirty = true;
@@ -495,6 +601,7 @@ impl Editor {
                 }
             }
         } else {
+            // TODO: Implement save-as prompt functionality
             self.set_status_message("No filename specified");
         }
     }
@@ -531,6 +638,255 @@ impl Editor {
             }
         }
         row.render = render;
+        row.hl = vec![HighlightType::Normal; row.render.len()];
+    }
+    
+    fn create_c_syntax() -> SyntaxHighlight {
+        let keywords = vec![
+            "switch", "if", "while", "for", "break", "continue", "return", "else",
+            "struct", "union", "typedef", "static", "enum", "class", "case",
+            "int|", "long|", "double|", "float|", "char|", "unsigned|", "signed|", "void|"
+        ].iter().map(|s| s.to_string()).collect();
+        
+        SyntaxHighlight {
+            file_type: "c".to_string(),
+            file_match: vec![".c".to_string(), ".h".to_string(), ".cpp".to_string()],
+            keywords,
+            singleline_comment_start: Some("//".to_string()),
+            multiline_comment_start: Some("/*".to_string()),
+            multiline_comment_end: Some("*/".to_string()),
+            flags: HL_HIGHLIGHT_NUMBERS | HL_HIGHLIGHT_STRINGS,
+        }
+    }
+    
+    fn create_rust_syntax() -> SyntaxHighlight {
+        let keywords = vec![
+            "as", "break", "const", "continue", "crate", "else", "enum", "extern", 
+            "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", 
+            "move", "mut", "pub", "ref", "return", "static", "struct", "super", 
+            "trait", "true", "type", "unsafe", "use", "where", "while", "async", 
+            "await", "dyn", "abstract", "become", "box", "do", "final", "macro", 
+            "override", "priv", "typeof", "unsized", "virtual", "yield",
+            "Self|", "self|", "i8|", "i16|", "i32|", "i64|", "i128|", "isize|",
+            "u8|", "u16|", "u32|", "u64|", "u128|", "usize|", "f32|", "f64|",
+            "bool|", "char|", "str|", "String|", "Vec|", "Option|", "Result|"
+        ].iter().map(|s| s.to_string()).collect();
+        
+        SyntaxHighlight {
+            file_type: "rust".to_string(),
+            file_match: vec![".rs".to_string()],
+            keywords,
+            singleline_comment_start: Some("//".to_string()),
+            multiline_comment_start: Some("/*".to_string()),
+            multiline_comment_end: Some("*/".to_string()),
+            flags: HL_HIGHLIGHT_NUMBERS | HL_HIGHLIGHT_STRINGS,
+        }
+    }
+    
+    fn create_python_syntax() -> SyntaxHighlight {
+        let keywords = vec![
+            "and", "as", "assert", "break", "class", "continue", "def", "del", 
+            "elif", "else", "except", "exec", "finally", "for", "from", "global", 
+            "if", "import", "in", "is", "lambda", "not", "or", "pass", "print", 
+            "raise", "return", "try", "while", "with", "yield", "async", "await",
+            "nonlocal", "False", "True", "None",
+            "int|", "float|", "str|", "bool|", "list|", "dict|", "tuple|", "set|",
+            "object|", "type|", "len|", "range|", "enumerate|", "zip|"
+        ].iter().map(|s| s.to_string()).collect();
+        
+        SyntaxHighlight {
+            file_type: "python".to_string(),
+            file_match: vec![".py".to_string(), ".pyw".to_string()],
+            keywords,
+            singleline_comment_start: Some("#".to_string()),
+            multiline_comment_start: Some("\"\"\"".to_string()),
+            multiline_comment_end: Some("\"\"\"".to_string()),
+            flags: HL_HIGHLIGHT_NUMBERS | HL_HIGHLIGHT_STRINGS,
+        }
+    }
+    
+    fn get_syntax_database() -> Vec<SyntaxHighlight> {
+        vec![
+            Self::create_c_syntax(),
+            Self::create_rust_syntax(),
+            Self::create_python_syntax(),
+        ]
+    }
+    
+    fn is_separator(c: char) -> bool {
+        c.is_whitespace() || ",.()+-/*=~%<>[];".contains(c)
+    }
+    
+    fn syntax_to_color(hl: HighlightType) -> u8 {
+        match hl {
+            HighlightType::Comment | HighlightType::MlComment => 36, // Cyan
+            HighlightType::Keyword1 => 33, // Yellow
+            HighlightType::Keyword2 => 32, // Green
+            HighlightType::String => 35, // Magenta
+            HighlightType::Number => 31, // Red
+            HighlightType::Match => 34, // Blue
+            HighlightType::Normal => 37, // White
+        }
+    }
+    
+    fn select_syntax_highlight(&mut self) {
+        self.syntax = None;
+        if let Some(filename) = &self.filename {
+            let db = Self::get_syntax_database();
+            for syntax in db {
+                for pattern in &syntax.file_match {
+                    if filename.contains(pattern) {
+                        if pattern.starts_with('.') || filename.ends_with(pattern) {
+                            self.syntax = Some(syntax.clone());
+                            // Re-highlight all rows
+                            for i in 0..self.rows.len() {
+                                self.update_syntax(i);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    
+    fn update_syntax(&mut self, row_idx: usize) {
+        if row_idx >= self.rows.len() {
+            return;
+        }
+        
+        let row = &self.rows[row_idx];
+        let mut hl = vec![HighlightType::Normal; row.render.len()];
+        
+        if let Some(syntax) = &self.syntax {
+            let mut prev_sep = true;
+            let mut in_string = None::<char>;
+            let mut in_comment = row_idx > 0 && self.rows[row_idx - 1].hl_open_comment;
+            
+            let scs = syntax.singleline_comment_start.as_ref().map(|s| s.as_str());
+            let mcs = syntax.multiline_comment_start.as_ref().map(|s| s.as_str());
+            let mce = syntax.multiline_comment_end.as_ref().map(|s| s.as_str());
+            
+            let render_chars: Vec<char> = row.render.chars().collect();
+            let mut i = 0;
+            
+            while i < render_chars.len() {
+                let c = render_chars[i];
+                let prev_hl = if i > 0 { hl[i - 1] } else { HighlightType::Normal };
+                
+                // Single-line comments
+                if let Some(scs_str) = scs {
+                    if !in_string.is_some() && !in_comment {
+                        if render_chars[i..].iter().collect::<String>().starts_with(scs_str) {
+                            for j in i..hl.len() {
+                                hl[j] = HighlightType::Comment;
+                            }
+                            break;
+                        }
+                    }
+                }
+                
+                // Multi-line comments
+                if let (Some(mcs_str), Some(mce_str)) = (mcs, mce) {
+                    if in_string.is_none() {
+                        if in_comment {
+                            hl[i] = HighlightType::MlComment;
+                            if render_chars[i..].iter().collect::<String>().starts_with(mce_str) {
+                                for j in i..std::cmp::min(i + mce_str.len(), hl.len()) {
+                                    hl[j] = HighlightType::MlComment;
+                                }
+                                i += mce_str.len();
+                                in_comment = false;
+                                prev_sep = true;
+                                continue;
+                            } else {
+                                i += 1;
+                                continue;
+                            }
+                        } else if render_chars[i..].iter().collect::<String>().starts_with(mcs_str) {
+                            for j in i..std::cmp::min(i + mcs_str.len(), hl.len()) {
+                                hl[j] = HighlightType::MlComment;
+                            }
+                            i += mcs_str.len();
+                            in_comment = true;
+                            continue;
+                        }
+                    }
+                }
+                
+                // Strings
+                if syntax.flags & HL_HIGHLIGHT_STRINGS != 0 {
+                    if let Some(string_char) = in_string {
+                        hl[i] = HighlightType::String;
+                        if c == '\\' && i + 1 < render_chars.len() {
+                            hl[i + 1] = HighlightType::String;
+                            i += 2;
+                            continue;
+                        }
+                        if c == string_char {
+                            in_string = None;
+                        }
+                        i += 1;
+                        prev_sep = true;
+                        continue;
+                    } else if c == '"' || c == '\'' {
+                        in_string = Some(c);
+                        hl[i] = HighlightType::String;
+                        i += 1;
+                        continue;
+                    }
+                }
+                
+                // Numbers
+                if syntax.flags & HL_HIGHLIGHT_NUMBERS != 0 {
+                    if (c.is_ascii_digit() && (prev_sep || prev_hl == HighlightType::Number)) ||
+                       (c == '.' && prev_hl == HighlightType::Number) {
+                        hl[i] = HighlightType::Number;
+                        i += 1;
+                        prev_sep = false;
+                        continue;
+                    }
+                }
+                
+                // Keywords
+                if prev_sep {
+                    let mut found_keyword = false;
+                    for keyword in &syntax.keywords {
+                        let is_type = keyword.ends_with('|');
+                        let kw = if is_type { &keyword[..keyword.len()-1] } else { keyword };
+                        
+                        let remaining: String = render_chars[i..].iter().collect();
+                        if remaining.starts_with(kw) && 
+                           (i + kw.len() >= render_chars.len() || Self::is_separator(render_chars[i + kw.len()])) {
+                            for j in i..std::cmp::min(i + kw.len(), hl.len()) {
+                                hl[j] = if is_type { HighlightType::Keyword2 } else { HighlightType::Keyword1 };
+                            }
+                            i += kw.len();
+                            found_keyword = true;
+                            break;
+                        }
+                    }
+                    if found_keyword {
+                        prev_sep = false;
+                        continue;
+                    }
+                }
+                
+                prev_sep = Self::is_separator(c);
+                i += 1;
+            }
+            
+            // Update row's highlight state
+            let changed = self.rows[row_idx].hl_open_comment != in_comment;
+            self.rows[row_idx].hl_open_comment = in_comment;
+            
+            // Propagate to next row if comment state changed
+            if changed && row_idx + 1 < self.rows.len() {
+                self.update_syntax(row_idx + 1);
+            }
+        }
+        
+        self.rows[row_idx].hl = hl;
     }
     
     fn find(&mut self) {
