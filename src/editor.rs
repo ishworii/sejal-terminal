@@ -28,6 +28,8 @@ pub struct Editor {
     status_time: std::time::Instant,
     dirty: bool,
     quit_times: u8,
+    last_match: Option<usize>,
+    search_direction: i32,
 }
 
 impl Buffer {
@@ -54,10 +56,12 @@ impl Editor {
             col_offset: 0,
             rows: Vec::new(),
             filename: None,
-            status_message: String::from("HELP: Ctrl-S = save | Ctrl-Q = quit"),
+            status_message: String::from("HELP: Ctrl-S = save | Ctrl-Q = quit | Ctrl-F = find"),
             status_time: std::time::Instant::now(),
             dirty: false,
             quit_times: 3,
+            last_match: None,
+            search_direction: 1,
         }
     }
 
@@ -104,6 +108,13 @@ impl Editor {
                 .. // Ignore other fields like kind and state
             } => {
                 self.save();
+            }
+            KeyEvent {
+                code: KeyCode::Char('f'),
+                modifiers: KeyModifiers::CONTROL,
+                .. // Ignore other fields like kind and state
+            } => {
+                self.find();
             }
             KeyEvent { code: KeyCode::Up, .. }
             | KeyEvent { code: KeyCode::Down, .. }
@@ -520,5 +531,122 @@ impl Editor {
             }
         }
         row.render = render;
+    }
+    
+    fn find(&mut self) {
+        let saved_cx = self.cursor_x;
+        let saved_cy = self.cursor_y;
+        let saved_col_offset = self.col_offset;
+        let saved_row_offset = self.row_offset;
+        
+        let query = self.prompt_with_callback("Search: %s (Use ESC/Arrows/Enter)", |editor, query, key| {
+            editor.find_callback(query, key);
+        });
+        
+        if query.is_none() {
+            // Search was cancelled, restore position
+            self.cursor_x = saved_cx;
+            self.cursor_y = saved_cy;
+            self.col_offset = saved_col_offset;
+            self.row_offset = saved_row_offset;
+        }
+    }
+    
+    fn find_callback(&mut self, query: &str, key: KeyCode) {
+        use crossterm::event::KeyCode::*;
+        
+        if query.is_empty() {
+            return;
+        }
+        
+        match key {
+            Enter | Esc => {
+                self.last_match = None;
+                self.search_direction = 1;
+                return;
+            }
+            Right | Down => {
+                self.search_direction = 1;
+            }
+            Left | Up => {
+                self.search_direction = -1;
+            }
+            _ => {
+                self.last_match = None;
+                self.search_direction = 1;
+            }
+        }
+        
+        if self.last_match.is_none() {
+            self.search_direction = 1;
+        }
+        
+        let mut current = self.last_match.unwrap_or(0) as i32;
+        
+        for _ in 0..self.rows.len() {
+            current += self.search_direction;
+            if current < 0 {
+                current = self.rows.len() as i32 - 1;
+            } else if current >= self.rows.len() as i32 {
+                current = 0;
+            }
+            
+            if let Some(row) = self.rows.get(current as usize) {
+                if let Some(match_pos) = row.render.find(query) {
+                    self.last_match = Some(current as usize);
+                    self.cursor_y = current as u16;
+                    self.cursor_x = self.rx_to_cx(current as usize, match_pos) as u16;
+                    self.row_offset = self.rows.len() as u16; // Force scroll to show match
+                    break;
+                }
+            }
+        }
+    }
+    
+    fn prompt_with_callback<F>(&mut self, prompt: &str, mut callback: F) -> Option<String>
+    where
+        F: FnMut(&mut Self, &str, KeyCode),
+    {
+        let mut buffer = String::new();
+        
+        loop {
+            self.set_status_message(&prompt.replace("%s", &buffer));
+            if self.refresh_screen().is_err() {
+                return None;
+            }
+            
+            if let Ok(key_event) = self.terminal.read_key() {
+                match key_event.code {
+                    KeyCode::Delete | KeyCode::Backspace => {
+                        if !buffer.is_empty() {
+                            buffer.pop();
+                        }
+                    }
+                    KeyCode::Esc => {
+                        callback(self, &buffer, KeyCode::Esc);
+                        self.set_status_message("");
+                        return None;
+                    }
+                    KeyCode::Enter => {
+                        if !buffer.is_empty() {
+                            callback(self, &buffer, KeyCode::Enter);
+                            self.set_status_message("");
+                            return Some(buffer);
+                        }
+                    }
+                    KeyCode::Char(c) => {
+                        if !c.is_control() {
+                            buffer.push(c);
+                        }
+                    }
+                    key => {
+                        // Pass arrow keys and other keys to callback
+                        callback(self, &buffer, key);
+                    }
+                }
+                
+                callback(self, &buffer, key_event.code);
+            }
+        }
     }
 }
